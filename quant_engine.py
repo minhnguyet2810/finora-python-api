@@ -72,6 +72,16 @@ def _load_prices_from_supabase(ticker: str, days: int = 365) -> pd.Series:
     return pd.Series(dtype=float)
 
 
+def _extract_rows_payload(payload: object) -> List[dict]:
+  if isinstance(payload, list):
+    return [r for r in payload if isinstance(r, dict)]
+  if isinstance(payload, dict):
+    data = payload.get("data")
+    if isinstance(data, list):
+      return [r for r in data if isinstance(r, dict)]
+  return []
+
+
 def _load_prices_from_market_api(ticker: str, days: int = 365) -> pd.Series:
   cache_key = (ticker.upper(), int(days))
   now = time.monotonic()
@@ -79,42 +89,68 @@ def _load_prices_from_market_api(ticker: str, days: int = 365) -> pd.Series:
   if cached and now - cached[0] <= PRICE_CACHE_TTL_SECONDS:
     return cached[1].copy()
 
-  api_base = os.getenv("NEXT_STOCK_API_BASE") or "http://localhost:3001"
-  query = f"days={days}"
-  if days >= 3000:
-    query += "&full_history=1"
-  timeout_sec = 30.0 if days >= 3000 else 8.0
-  try:
-    with httpx.Client(timeout=timeout_sec) as client:
-      resp = client.get(f"{api_base}/api/stocks/{ticker.upper()}?{query}")
-      resp.raise_for_status()
-      rows = resp.json()
-    if not isinstance(rows, list) or len(rows) < 40:
-      return pd.Series(dtype=float)
-    frame = pd.DataFrame(rows)
-    if "timestamp" not in frame.columns:
-      return pd.Series(dtype=float)
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
-    if pd.api.types.is_datetime64tz_dtype(frame["timestamp"]):
-      frame["timestamp"] = frame["timestamp"].dt.tz_convert("UTC").dt.tz_localize(None)
-    if "adjusted_close" in frame.columns:
-      frame["adj_close"] = pd.to_numeric(frame["adjusted_close"], errors="coerce")
-    elif "adj_close" in frame.columns:
-      frame["adj_close"] = pd.to_numeric(frame["adj_close"], errors="coerce")
-    else:
-      frame["adj_close"] = pd.to_numeric(frame.get("close"), errors="coerce")
-    frame = frame.dropna(subset=["timestamp", "adj_close"]).sort_values("timestamp")
-    series = pd.Series(frame["adj_close"].to_numpy(), index=frame["timestamp"])
-    PRICE_CACHE[cache_key] = (now, series.copy())
-    return series
-  except Exception:
-    return pd.Series(dtype=float)
+  # Priority: explicit stock API base -> frontend origin -> known production URL.
+  candidate_bases = []
+  for base in [
+    os.getenv("NEXT_STOCK_API_BASE"),
+    os.getenv("FRONTEND_ORIGIN"),
+    "https://nguyet-fin-engine.vercel.app",
+  ]:
+    if not base:
+      continue
+    normalized = str(base).rstrip("/")
+    if normalized not in candidate_bases:
+      candidate_bases.append(normalized)
+
+  # Avoid huge full-history pulls first; they often timeout on serverless runtimes.
+  effective_days = max(90, min(int(days), 1500))
+  query_candidates = [
+    f"days={effective_days}",
+    "days=1095",
+    "days=730",
+    "days=365",
+  ]
+
+  for api_base in candidate_bases:
+    for query in query_candidates:
+      try:
+        with httpx.Client(timeout=12.0) as client:
+          resp = client.get(f"{api_base}/api/stocks/{ticker.upper()}?{query}")
+          resp.raise_for_status()
+          payload = resp.json()
+        rows = _extract_rows_payload(payload)
+        if len(rows) < 40:
+          continue
+        frame = pd.DataFrame(rows)
+        if "timestamp" not in frame.columns:
+          continue
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], errors="coerce")
+        if pd.api.types.is_datetime64tz_dtype(frame["timestamp"]):
+          frame["timestamp"] = frame["timestamp"].dt.tz_convert("UTC").dt.tz_localize(None)
+        if "adjusted_close" in frame.columns:
+          frame["adj_close"] = pd.to_numeric(frame["adjusted_close"], errors="coerce")
+        elif "adj_close" in frame.columns:
+          frame["adj_close"] = pd.to_numeric(frame["adj_close"], errors="coerce")
+        else:
+          frame["adj_close"] = pd.to_numeric(frame.get("close"), errors="coerce")
+        frame = frame.dropna(subset=["timestamp", "adj_close"]).sort_values("timestamp")
+        series = pd.Series(frame["adj_close"].to_numpy(), index=frame["timestamp"])
+        if len(series) >= 40:
+          PRICE_CACHE[cache_key] = (now, series.copy())
+          return series
+      except Exception:
+        continue
+  return pd.Series(dtype=float)
 
 
 def _load_prices_live_first(ticker: str, days: int = 365) -> pd.Series:
   market_series = _load_prices_from_market_api(ticker, days=days)
   if len(market_series) >= 40:
     return market_series
+  # Last fallback for production resilience: reuse recently synchronized cloud prices.
+  supabase_series = _load_prices_from_supabase(ticker, days=max(365, min(int(days), 1500)))
+  if len(supabase_series) >= 40:
+    return supabase_series
   return pd.Series(dtype=float)
 
 
