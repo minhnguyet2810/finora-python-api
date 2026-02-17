@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+pydantic
+numpy
+pandas
+statsmodels
+arch
+supabase
+feedparser
+httpx
+google-generativeai
+scikit-learn
+openpyxl

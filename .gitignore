@@ -1,0 +1,11 @@
+__pycache__/
+.mplconfig/
+*.pyc
+venv/
+.venv/
+
+# Large local datasets (not needed for core API deploy)
+application_train.csv
+bureau.csv
+Topic_2_fraud.csv
+data/
